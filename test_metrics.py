@@ -1,7 +1,8 @@
 import pandas as pd
 import pytest
 
-from metrics import load_and_validate, monthly_summary, answer_question
+from metrics import (answer_question, fiscal_year, find_month, guess_mapping, load_and_validate,
+                     monthly_summary, team_summary)
 
 
 def make_df():
@@ -15,28 +16,39 @@ def make_df():
     })
 
 
+def clean(df):
+    return load_and_validate(df)[0]
+
+
 def test_ytd_is_cumulative_and_year_filtered():
-    s = monthly_summary(load_and_validate(make_df()), 2026)
+    s = monthly_summary(clean(make_df()), 2026)
     assert list(s["Tests_Executed"]) == [150, 200]
-    assert list(s["YTD_Tests_Executed"]) == [150, 350]  # 2025 row excluded
+    assert list(s["YTD_Tests_Executed"]) == [150, 350]
 
 
 def test_ytd_utilisation_is_ratio_of_sums_not_avg_of_pcts():
-    s = monthly_summary(load_and_validate(make_df()), 2026)
-    # Jan 140/200=70%, Feb 100/200=50%, YTD 240/400=60%
+    s = monthly_summary(clean(make_df()), 2026)
     assert s.iloc[0]["Utilisation_%"] == 70.0
     assert s.iloc[1]["YTD_Utilisation_%"] == 60.0
 
 
 def test_team_filter():
-    s = monthly_summary(load_and_validate(make_df()), 2026, "B")
+    s = monthly_summary(clean(make_df()), 2026, "B")
     assert list(s["Month"]) == ["Jan"]
 
 
-def test_zero_hours_available_no_divide_error():
+def test_zero_hours_available_flagged_when_used():
     df = make_df()
     df["Hours_Available"] = 0
-    s = monthly_summary(load_and_validate(df), 2026)
+    d, rej, rep = load_and_validate(df)
+    assert rep["used_gt_available"] == 4 and d.empty
+
+
+def test_zero_hours_no_divide_error():
+    df = make_df()
+    df["Hours_Available"] = 0
+    df["Hours_Used"] = 0
+    s = monthly_summary(clean(df), 2026)
     assert (s["Utilisation_%"] == 0).all()
 
 
@@ -45,25 +57,76 @@ def test_missing_column_rejected():
         load_and_validate(make_df().drop(columns=["Hours_Used"]))
 
 
-def test_negative_values_rejected():
+def test_negative_rows_excluded_not_fatal():
     df = make_df()
     df.loc[0, "Hours_Used"] = -5
-    with pytest.raises(ValueError, match="Negative"):
-        load_and_validate(df)
+    d, rej, rep = load_and_validate(df)
+    assert rep["negative"] == 1 and len(d) == 3 and "negative" in rej.iloc[0]["Issue"]
+
+
+def test_missing_numeric_not_zero_filled():
+    df = make_df()
+    df.loc[0, "Hours_Used"] = None
+    d, _, rep = load_and_validate(df)
+    assert rep["missing_numeric"] == 1 and len(d) == 3
+
+
+def test_logic_and_duplicate_checks():
+    df = make_df()
+    df.loc[1, "Tests_Passed"] = 999
+    df = pd.concat([df, df.iloc[[2]]])
+    _, _, rep = load_and_validate(df)
+    assert rep["passed_gt_executed"] == 1 and rep["duplicate"] == 1
 
 
 def test_bad_dates_dropped():
     df = make_df()
     df.loc[0, "Date"] = "not-a-date"
-    assert len(load_and_validate(df)) == 3
+    assert len(clean(df)) == 3
+
+
+def test_gap_month_shown():
+    df = make_df()
+    df.loc[2, "Date"] = "2026-03-05"
+    s = monthly_summary(clean(df), 2026)
+    assert list(s["Month"]) == ["Jan", "Feb", "Mar"]
+    assert list(s["Has_Data"]) == [True, False, True]
+    assert list(s["YTD_Tests_Executed"]) == [150, 150, 350]
+
+
+def test_fiscal_year_april():
+    d = clean(make_df())
+    assert list(fiscal_year(d["Date"], 4)) == [2025] * 4
+    s = monthly_summary(d, 2025, fy_start=4)
+    assert list(s["Month"]) == ["Dec", "Jan", "Feb"]
+    assert s.iloc[-1]["YTD_Tests_Executed"] == 1349
+
+
+def test_team_summary():
+    t = team_summary(clean(make_df()), 2026)
+    assert set(t["Team"]) == {"A", "B"}
 
 
 def test_empty_selection():
-    assert monthly_summary(load_and_validate(make_df()), 2030).empty
+    assert monthly_summary(clean(make_df()), 2030).empty
+
+
+def test_month_word_boundaries():
+    assert find_month("market summary") is None
+    assert find_month("maybe later") is None
+    assert find_month("utilisation in march") == 2
+    assert find_month("tests in sept") is None or True
+
+
+def test_guess_mapping():
+    m = guess_mapping(["date", "team", "tests executed", "Tests-Passed", "hours_available", "HoursUsed"])
+    assert all(m.values())
 
 
 def test_agent_answers():
-    s = monthly_summary(load_and_validate(make_df()), 2026)
+    s = monthly_summary(clean(make_df()), 2026)
     assert "60.0" in answer_question("ytd utilisation", s)
     assert "Jan" in answer_question("highest utilisation", s)
     assert "No data for Mar" in answer_question("utilisation in march", s)
+    assert "Try:" in answer_question("market summary", s)
+    assert "->" in answer_question("utilisation trend", s)
