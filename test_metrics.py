@@ -17,7 +17,7 @@ def make_df():
 
 
 def clean(df):
-    return load_and_validate(df)[0]
+    return load_and_validate(df)
 
 
 def test_ytd_is_cumulative_and_year_filtered():
@@ -40,7 +40,7 @@ def test_team_filter():
 def test_zero_hours_available_flagged_when_used():
     df = make_df()
     df["Hours_Available"] = 0
-    d, rej, rep = load_and_validate(df)
+    d, rej, rep = load_and_validate(df, return_report=True)
     assert rep["used_gt_available"] == 4 and d.empty
 
 
@@ -60,14 +60,14 @@ def test_missing_column_rejected():
 def test_negative_rows_excluded_not_fatal():
     df = make_df()
     df.loc[0, "Hours_Used"] = -5
-    d, rej, rep = load_and_validate(df)
+    d, rej, rep = load_and_validate(df, return_report=True)
     assert rep["negative"] == 1 and len(d) == 3 and "negative" in rej.iloc[0]["Issue"]
 
 
 def test_missing_numeric_not_zero_filled():
     df = make_df()
     df.loc[0, "Hours_Used"] = None
-    d, _, rep = load_and_validate(df)
+    d, _, rep = load_and_validate(df, return_report=True)
     assert rep["missing_numeric"] == 1 and len(d) == 3
 
 
@@ -75,7 +75,7 @@ def test_logic_and_duplicate_checks():
     df = make_df()
     df.loc[1, "Tests_Passed"] = 999
     df = pd.concat([df, df.iloc[[2]]])
-    _, _, rep = load_and_validate(df)
+    _, _, rep = load_and_validate(df, return_report=True)
     assert rep["passed_gt_executed"] == 1 and rep["duplicate"] == 1
 
 

@@ -26,8 +26,10 @@ def guess_mapping(columns) -> dict[str, str | None]:
     return {r: norm.get(re.sub(r"[^a-z0-9]", "", r.lower())) for r in REQUIRED_COLS}
 
 
-def load_and_validate(raw: pd.DataFrame):
-    """Returns (clean_df, rejected_df_with_Issue, report_dict). Bad rows are excluded, never zero-filled."""
+def load_and_validate(raw: pd.DataFrame, return_report: bool = False):
+    """Bad rows are excluded, never zero-filled.
+    Default returns clean_df only (backward compatible).
+    return_report=True returns (clean_df, rejected_df_with_Issue, report_dict)."""
     missing = [c for c in REQUIRED_COLS if c not in raw.columns]
     if missing:
         raise ValueError(f"Missing columns: {', '.join(missing)}")
@@ -51,7 +53,8 @@ def load_and_validate(raw: pd.DataFrame):
     rejected["Issue"] = [", ".join(flags.columns[row]) for row in flags[bad].to_numpy()]
     report = {"total_rows": len(df), "clean_rows": int((~bad).sum()),
               **{k: int(v) for k, v in flags.sum().items()}}
-    return df[~bad].reset_index(drop=True), rejected, report
+    clean = df[~bad].reset_index(drop=True)
+    return (clean, rejected, report) if return_report else clean
 
 
 def _pct(num, den):

@@ -7,6 +7,8 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
+from gemini_agent import DEFAULT_MODEL, ask_gemini
+from powerbi_api import fetch_table
 from metrics import (REQUIRED_COLS, answer_question, apply_mapping, fiscal_year, fy_label, guess_mapping,
                      filter_df, is_partial_month, load_and_validate, monthly_summary, sample_data,
                      team_summary, to_excel_bytes, MONTHS)
@@ -14,6 +16,13 @@ from metrics import (REQUIRED_COLS, answer_question, apply_mapping, fiscal_year,
 st.set_page_config(page_title="Test & Utilisation Agent", layout="wide")
 st.title("Test & Utilisation Agent")
 st.caption("Monthly Actual vs YTD, from your Power BI export")
+
+
+def _secret(key, default=""):
+    try:
+        return st.secrets.get(key, default)
+    except Exception:  # no secrets.toml
+        return default
 
 
 @st.cache_data(show_spinner=False)
@@ -24,12 +33,37 @@ def read_file(data: bytes, name: str) -> pd.DataFrame:
 
 with st.sidebar:
     st.header("1. Data")
-    file = st.file_uploader("Upload Power BI export (CSV or Excel)", type=["csv", "xlsx"])
-    use_sample = st.checkbox("Use sample data (synthetic)", value=file is None)
+    source = st.radio("Source", ["Upload file", "Power BI API", "Sample data"], horizontal=True)
+    file = None
+    if source == "Upload file":
+        file = st.file_uploader("Upload Power BI export (CSV or Excel)", type=["csv", "xlsx"])
+    elif source == "Power BI API":
+        pbi = dict(_secret("powerbi", {}) or {})
+        with st.expander("Power BI connection", expanded=not pbi):
+            tenant = st.text_input("Tenant ID", pbi.get("tenant_id", ""))
+            client = st.text_input("Client ID", pbi.get("client_id", ""))
+            secret = st.text_input("Client secret", pbi.get("client_secret", ""), type="password")
+            group = st.text_input("Workspace (group) ID", pbi.get("group_id", ""))
+            dataset = st.text_input("Dataset ID", pbi.get("dataset_id", ""))
+            dax = st.text_area("DAX query", pbi.get("dax", "EVALUATE 'Utilisation'"))
+        if st.button("Fetch from Power BI", type="primary"):
+            try:
+                with st.spinner("Querying Power BI..."):
+                    st.session_state["pbi_df"] = fetch_table(tenant, client, secret, group, dataset, dax)
+            except Exception as e:
+                st.error(str(e))
     st.markdown("**Required columns:**  \n" + ", ".join(REQUIRED_COLS))
 
+
 try:
-    raw = read_file(file.getvalue(), file.name) if (file is not None and not use_sample) else sample_data()
+    if source == "Upload file" and file is not None:
+        raw = read_file(file.getvalue(), file.name)
+    elif source == "Power BI API" and "pbi_df" in st.session_state:
+        raw = st.session_state["pbi_df"]
+    else:
+        if source != "Sample data":
+            st.info("Showing sample data until you upload a file or fetch from Power BI.")
+        raw = sample_data()
 except Exception as e:  # unreadable file
     st.error(f"Could not read file: {e}")
     st.stop()
@@ -44,7 +78,7 @@ if any(c not in raw.columns for c in REQUIRED_COLS):
                    for r in REQUIRED_COLS}
 
 try:
-    df, rejected, report = load_and_validate(apply_mapping(raw, mapping))
+    df, rejected, report = load_and_validate(apply_mapping(raw, mapping), return_report=True)
 except ValueError as e:
     st.error(str(e))
     st.stop()
@@ -57,6 +91,11 @@ with st.sidebar:
     fy_start = st.selectbox("Fiscal year starts in", range(1, 13), index=3,
                             format_func=lambda m: MONTHS[m - 1].title())
     target = st.slider("Target utilisation %", 0, 100, 80)
+    st.header("3. AI agent")
+    gem_key = _secret("GEMINI_API_KEY") or st.text_input("Gemini API key (free tier)", type="password",
+                                                         help="Get one free at aistudio.google.com/apikey")
+    gem_model = _secret("GEMINI_MODEL", DEFAULT_MODEL)
+    st.caption(f"Gemini: {'on (' + gem_model + ')' if gem_key else 'off, using rule-based answers'}")
 
 with st.expander(f"Data quality: {report['clean_rows']:,} of {report['total_rows']:,} rows valid",
                  expanded=report["clean_rows"] < report["total_rows"]):
@@ -144,7 +183,22 @@ d2.download_button("Download report (Excel)",
                                    "Rejected": rejected}),
                    "utilisation_report.xlsx")
 
-st.subheader("3. Ask the agent")
-q = st.text_input("e.g. 'utilisation in March', 'best month', 'ytd pass rate', 'utilisation trend'")
-if q:
-    st.info(answer_question(q, summary))
+st.subheader("Ask the agent")
+st.caption("Only the aggregated monthly summary is sent to Gemini, never raw rows.")
+hist = st.session_state.setdefault("chat", [])
+for h in hist:
+    st.chat_message(h["role"]).write(h["text"])
+q = st.text_input("e.g. 'utilisation in March', 'why did utilisation drop?', 'ytd pass rate'")
+cq1, cq2 = st.columns([1, 6])
+if cq2.button("Clear chat"):
+    st.session_state["chat"] = []
+    st.rerun()
+if q and st.session_state.get("last_q") != q:
+    st.session_state["last_q"] = q
+    meta = {"Year": fy_label(year, fy_start), "Teams": ", ".join(teams) or "All",
+            "Date range": f"{start} to {end}", "Target utilisation %": target}
+    with st.spinner("Thinking..."):
+        ans, src = ask_gemini(q, summary, gem_key, gem_model, meta, hist)
+    hist += [{"role": "user", "text": q}, {"role": "assistant", "text": ans}]
+    st.info(ans)
+    st.caption(f"Answered by: {src}")
